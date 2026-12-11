@@ -76,6 +76,28 @@ export class CompileError extends Error {
 	}
 }
 
+/**
+ * A literal `like` / `glob` pattern longer than D1 accepts.
+ *
+ * A `CompileError`, so every existing catch still sees it. Its own type exists
+ * because this is the one compile failure that routinely comes from end-user
+ * input — a search box wrapped in `%…%` — and a caller should be able to answer
+ * that with a 400 without matching on a message. Better: check the term with
+ * `fitsPatternLimit` first, so the request is refused before a query is built.
+ */
+export class PatternTooLongError extends CompileError {
+	constructor(
+		message: string,
+		/** UTF-8 bytes of the refused pattern. */
+		readonly bytes: number,
+		/** D1's cap, `MAX_PATTERN_BYTES`. */
+		readonly limit: number,
+	) {
+		super(message);
+		this.name = 'PatternTooLongError';
+	}
+}
+
 /** Thrown by the `transaction()` stub. D1 has no interactive transactions. */
 export class NoTransactionsError extends Error {
 	constructor() {

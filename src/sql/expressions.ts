@@ -1,5 +1,5 @@
-import { CompileError } from '../errors.js';
-import { exceedsBytes, MAX_PATTERN_BYTES } from '../limits.js';
+import { CompileError, PatternTooLongError } from '../errors.js';
+import { exceedsBytes, MAX_PATTERN_BYTES, utf8Bytes } from '../limits.js';
 import type { Column } from '../schema/columns.js';
 import { isColumn } from '../schema/columns.js';
 import type { D1Param, Query, RenderContext, SQLChunk } from './sql.js';
@@ -71,10 +71,14 @@ export const lte = binary('<=');
  */
 const patternBinary = (operator: string) => <T>(left: Operand<T>, right: Value<T>): Condition => {
 	if (typeof right === 'string' && exceedsBytes(right, MAX_PATTERN_BYTES)) {
-		throw new CompileError(
-			`A ${operator.replace('not ', '')} pattern of ${right.length} characters exceeds D1's `
+		const bytes = utf8Bytes(right);
+		throw new PatternTooLongError(
+			`A ${operator.replace('not ', '')} pattern of ${bytes} bytes exceeds D1's `
 				+ `${MAX_PATTERN_BYTES}-byte limit. Narrow the pattern, or match with a different predicate — `
-				+ 'a long literal prefix is usually better expressed as a range on an indexed column.',
+				+ 'a long literal prefix is usually better expressed as a range on an indexed column. '
+				+ 'If it comes from user input, check it with fitsPatternLimit() before building the query.',
+			bytes,
+			MAX_PATTERN_BYTES,
 		);
 	}
 	return sql<boolean>`${left} ${sql.raw(operator)} ${bindValue(left, right)}`;

@@ -68,6 +68,24 @@ export const exceedsBytes = (text: string, limit: number): boolean => {
 	return encoder.encode(text).length > limit;
 };
 
+/** UTF-8 length of `text`. For error messages; the hot path uses `exceedsBytes`. */
+export const utf8Bytes = (text: string): number => {
+	encoder ??= new TextEncoder();
+	return encoder.encode(text).length;
+};
+
+/**
+ * Whether `pattern` — the whole pattern, wildcards included — fits D1's
+ * `like` / `glob` cap. The same test `like()` applies, exported so a request
+ * validator can refuse an over-long search term as bad input instead of letting
+ * the query builder throw on it:
+ *
+ * ```ts
+ * q: z.string().refine((q) => fitsPatternLimit(`%${q}%`), 'Search term is too long')
+ * ```
+ */
+export const fitsPatternLimit = (pattern: string): boolean => !exceedsBytes(pattern, MAX_PATTERN_BYTES);
+
 /**
  * The plan-dependent counters, held for as long as the database object lives.
  *

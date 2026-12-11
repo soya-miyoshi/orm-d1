@@ -129,7 +129,10 @@ the latter also carries `.sql`.
 Compile-time refusals are reachable from caller-controlled input in a few places by size
 rather than by content — an `inArray` list past the bound-parameter budget, a `like` pattern
 past D1's 50-byte cap. Bound the input before it reaches the builder when the size is the
-caller's to choose.
+caller's to choose. For a search term, ``fitsPatternLimit(`%${q}%`)`` is the exact test `like()`
+applies (UTF-8 bytes, wildcards included), so a validator can refuse it as bad input; a term
+that slips through throws `PatternTooLongError`, a `CompileError` subclass carrying `bytes`
+and `limit`, which can be mapped to a 400 by type.
 
 ## The migration CLI
 

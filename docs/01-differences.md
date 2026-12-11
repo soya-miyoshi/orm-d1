@@ -333,7 +333,7 @@ the query:
 | Bound parameters per statement | 100 | drives insert chunking and the `inArray` strategy; an error only where neither applies |
 | SQL statement length | 100,000 bytes of text — bound parameters are sent separately | error naming `maxParams` as the lever |
 | Arguments to one SQL function | 32 | error |
-| `LIKE` / `GLOB` pattern | 50 bytes, when the pattern is a literal at the call site | error |
+| `LIKE` / `GLOB` pattern | 50 bytes, when the pattern is a literal at the call site | `PatternTooLongError` (a `CompileError`); `fitsPatternLimit()` applies the same test to input |
 | Columns per table | 100 | checked at `sqliteTable(…)` |
 
 Checked after execution, and only when `plan` is set: statements per Worker invocation and

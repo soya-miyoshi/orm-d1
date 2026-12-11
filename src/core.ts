@@ -126,9 +126,10 @@ export { OrmD1Database, ormD1 } from './runtime/database.js';
 export type { QueryEvent } from './runtime/result.js';
 export type { BudgetOptions, TableUsage, UsageSnapshot } from './runtime/usage.js';
 export type { BudgetReason } from './errors.js';
-export { D1BudgetExceededError, OrmD1QueryError, NoTransactionsError } from './errors.js';
+export { D1BudgetExceededError, OrmD1QueryError, NoTransactionsError, PatternTooLongError } from './errors.js';
 export type { D1Plan, PlanLimits } from './limits.js';
 export {
+	fitsPatternLimit,
 	MAX_COLUMNS_PER_TABLE,
 	MAX_FUNCTION_ARGS,
 	MAX_PATTERN_BYTES,

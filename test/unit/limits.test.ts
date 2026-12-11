@@ -13,12 +13,14 @@ import {
 	coalesce,
 	compilePlan,
 	eq,
+	fitsPatternLimit,
 	glob,
 	integer,
 	like,
 	MAX_COLUMNS_PER_TABLE,
 	MAX_FUNCTION_ARGS,
 	MAX_PATTERN_BYTES,
+	PatternTooLongError,
 	PLAN_LIMITS,
 	ph,
 	query,
@@ -29,6 +31,15 @@ import {
 import { exceedsBytes, InvocationBudget, MAX_STATEMENT_BYTES } from '../../src/limits.js';
 
 const users = sqliteTable('users', { id: integer('id').primaryKey(), name: text('name') });
+
+const threw = (fn: () => unknown): boolean => {
+	try {
+		fn();
+		return false;
+	} catch {
+		return true;
+	}
+};
 
 describe('byte counting', () => {
 	it('measures UTF-8 bytes, not UTF-16 code units', () => {
@@ -52,6 +63,32 @@ describe('pattern length', () => {
 		expect(() => like(users.name, 'a'.repeat(MAX_PATTERN_BYTES))).not.toThrow();
 		// 18 characters, 54 bytes.
 		expect(() => like(users.name, '猫'.repeat(18))).toThrow(/50-byte limit/);
+	});
+
+	it('throws a typed error a caller can map to bad input', () => {
+		let caught: unknown;
+		try {
+			like(users.name, `%${'猫'.repeat(18)}%`);
+		} catch (error) {
+			caught = error;
+		}
+		// Still a CompileError, so existing catches keep working.
+		expect(caught).toBeInstanceOf(CompileError);
+		expect(caught).toBeInstanceOf(PatternTooLongError);
+		expect(caught).toMatchObject({ name: 'PatternTooLongError', bytes: 56, limit: MAX_PATTERN_BYTES });
+		expect((caught as Error).message).toMatch(/pattern of 56 bytes/);
+	});
+
+	it('exposes the same test for validating input before a query is built', () => {
+		expect(fitsPatternLimit('a'.repeat(MAX_PATTERN_BYTES))).toBe(true);
+		expect(fitsPatternLimit('a'.repeat(MAX_PATTERN_BYTES + 1))).toBe(false);
+		// 16 kanji are 48 bytes, so `%…%` lands exactly on the cap; 17 do not fit.
+		expect(fitsPatternLimit(`%${'猫'.repeat(16)}%`)).toBe(true);
+		expect(fitsPatternLimit(`%${'猫'.repeat(17)}%`)).toBe(false);
+		// Whatever it accepts, like() accepts, and the reverse.
+		for (const pattern of [`%${'猫'.repeat(16)}%`, `%${'猫'.repeat(17)}%`, 'a'.repeat(51)]) {
+			expect(fitsPatternLimit(pattern)).toBe(!threw(() => like(users.name, pattern)));
+		}
 	});
 
 	it('leaves a placeholder to the database, being unknowable here', () => {
