@@ -181,7 +181,26 @@ export interface ColumnMeta {
 	 * forwarded to `DrizzleColumnShape.generated` — see the note there.
 	 */
 	generated?: boolean | undefined;
+	/**
+	 * Name of the table the column was read through — the alias, when there is
+	 * one. Read by `SelectionToRow`, which has to know whether a flat column sits
+	 * on the nullable side of an outer join. Absent on a bare `Column`.
+	 */
+	tableName?: TableTag<string> | undefined;
 }
+
+/**
+ * A table name that can be inferred but does not take part in assignability:
+ * the parameter is deliberately unused, so `TableTag<'a'>` and `TableTag<'b'>`
+ * are the same shape. A helper typed `(t: { createdAt: typeof places.createdAt })`
+ * must keep accepting every table with such a column.
+ */
+export interface TableTag<_TName extends string> {
+	readonly tableTag?: never;
+}
+
+/** The name a column's metadata carries, or `never` for a bare `Column`. */
+export type TableNameOf<M> = M extends { tableName: TableTag<infer N extends string> } ? N : never;
 
 export class Column<M extends ColumnMeta = ColumnMeta> extends SQLiteColumnEntity implements SQLChunk<M['data']> {
 	static override readonly [entityKind]: string = 'SQLiteColumn';

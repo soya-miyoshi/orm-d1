@@ -2,9 +2,9 @@ import type { CompiledQuery } from '../plan/compile.js';
 import { compileSelect, projectedColumns, projectedNullableGroups } from '../plan/compile.js';
 import type { Join, JoinType, Selection, SelectPlan } from '../plan/plan.js';
 import { emptySelectPlan } from '../plan/plan.js';
-import type { Column, ColumnConfig, ColumnMeta } from '../schema/columns.js';
+import type { Column, ColumnConfig, ColumnMeta, TableNameOf } from '../schema/columns.js';
 import { columnClassFor, isColumn } from '../schema/columns.js';
-import type { ColumnsMap, NameOf, NullableColumns, Subquery, Table } from '../schema/table.js';
+import type { ColumnsMap, NameOf, NullableColumns, RenamedColumns, Subquery, Table } from '../schema/table.js';
 import type { InferSelect, Simplify } from '../schema/infer.js';
 import { createSubquery } from '../schema/table.js';
 import type { Condition } from '../sql/expressions.js';
@@ -63,28 +63,108 @@ export type SubqueryColumns<TRow> = {
  */
 type SubqueryLeaf = string | number | bigint | boolean | Date | Uint8Array | ArrayBuffer | null | undefined;
 
-/** Map a user-supplied projection to its row type. */
-export type SelectionToRow<S> = Simplify<
+/** Whether a column was read through one of the tables named in `TNullable`. */
+type OnNullableSide<M extends ColumnMeta, TNullable extends string> = [TNullable] extends [never] ? false
+	: [TableNameOf<M>] extends [never] ? false
+	: TableNameOf<M> extends TNullable ? true
+	: false;
+
+/**
+ * A column's decoded type in a projection. A `notNull` column still comes back
+ * `null` when an outer join missed its table.
+ */
+type ProjectedValue<M extends ColumnMeta, TNullable extends string> = M['notNull'] extends true
+	? OnNullableSide<M, TNullable> extends true ? M['data'] | null : M['data']
+	: M['data'] | null;
+
+/** The tables a group's direct columns belong to. `sql` leaves and deeper groups do not count. */
+type GroupTables<S> = {
+	[K in keyof S]: S[K] extends Column<infer M extends ColumnMeta> ? TableNameOf<M> : never;
+}[keyof S];
+
+type IsUnion<T, U = T> = [T] extends [never] ? false : T extends unknown ? [U] extends [T] ? false : true : never;
+
+/**
+ * Whether the mapper returns `null` for a whole group — the type-level half of
+ * `explicitNullableGroups` (src/plan/compile.ts): its direct columns all come
+ * from one table, and that table is on the nullable side.
+ */
+type Collapses<S, TNullable extends string> = [TNullable] extends [never] ? false
+	: [GroupTables<S>] extends [never] ? false
+	: IsUnion<GroupTables<S>> extends false ? [GroupTables<S>] extends [TNullable] ? true : false
+	: false;
+
+/**
+ * Map a user-supplied projection to its row type. `TNullable` names the tables
+ * an outer join can miss.
+ */
+export type SelectionToRow<S, TNullable extends string = never> = Simplify<
 	{
-		[K in keyof S]: S[K] extends Column<infer M extends ColumnMeta>
-			? M['notNull'] extends true ? M['data'] : M['data'] | null
+		[K in keyof S]: S[K] extends Column<infer M extends ColumnMeta> ? ProjectedValue<M, TNullable>
 			: S[K] extends SQLChunk<infer T> ? T
-			: S[K] extends object ? SelectionToRow<S[K]>
+			// Only a depth-1 group collapses, so anything nested inside it widens
+			// its leaves instead.
+			: S[K] extends object ? Collapses<S[K], TNullable> extends true ? CollapsedGroup<S[K], TNullable> | null
+				: NestedRow<S[K], TNullable>
+			: never;
+	}
+>;
+
+/** A group below depth 1, or one that mixes tables: never `null` itself. */
+type NestedRow<S, TNullable extends string> = Simplify<
+	{
+		[K in keyof S]: S[K] extends Column<infer M extends ColumnMeta> ? ProjectedValue<M, TNullable>
+			: S[K] extends SQLChunk<infer T> ? T
+			: S[K] extends object ? NestedRow<S[K], TNullable>
+			: never;
+	}
+>;
+
+/** A group that is present: its own columns were found, so they keep their declared nullability. */
+type CollapsedGroup<S, TNullable extends string> = Simplify<
+	{
+		[K in keyof S]: S[K] extends Column<infer M extends ColumnMeta> ? ProjectedValue<M, never>
+			: S[K] extends SQLChunk<infer T> ? T
+			: S[K] extends object ? NestedRow<S[K], TNullable>
 			: never;
 	}
 >;
 
 export interface SelectState {
-	row: unknown;
+	/** The hand-written projection, mapped only once the joins are known. */
+	selection: unknown;
+	/** Tables an outer join can miss, by name. */
+	nullable: string;
 	baseName: string;
 	baseRow: unknown;
 	joined: Record<string, unknown>;
 	explicit: boolean;
 }
 
-export type ResultRow<S extends SelectState> = S['explicit'] extends true ? S['row']
+export type ResultRow<S extends SelectState> = S['explicit'] extends true ? SelectionToRow<S['selection'], S['nullable']>
 	: [keyof S['joined']] extends [never] ? S['baseRow']
 	: Simplify<{ [K in S['baseName']]: S['baseRow'] } & S['joined']>;
+
+/**
+ * The same fold as `nullableTables` (src/plan/compile.ts): `left` adds the
+ * joined table, `inner` and `cross` take it out, `right` adds everything before
+ * it, `full` adds everything. A table whose name is not a literal is left alone,
+ * since it would match every column.
+ */
+type AddNullable<
+	S extends SelectState,
+	TName extends string,
+	TNullable extends boolean,
+	TBaseNullable extends boolean,
+> = string extends TName ? S['nullable']
+	:
+		| Exclude<
+			S['nullable'] | (TBaseNullable extends true ? Literal<S['baseName'] | (keyof S['joined'] & string)> : never),
+			TName
+		>
+		| (TNullable extends true ? TName : never);
+
+type Literal<T extends string> = string extends T ? never : T;
 
 /**
  * `TBaseNullable` is the right/full half of an outer join.
@@ -101,7 +181,8 @@ type AddJoin<
 	TNullable extends boolean,
 	TBaseNullable extends boolean = false,
 > = Simplify<
-	Omit<S, 'joined' | 'baseRow'> & {
+	Omit<S, 'joined' | 'baseRow' | 'nullable'> & {
+		nullable: AddNullable<S, NameOf<T>, TNullable, TBaseNullable>;
 		baseRow: TBaseNullable extends true ? S['baseRow'] | null : S['baseRow'];
 		// TBaseNullable also matches the runtime fold in `nullableTables`
 		// (src/plan/compile.ts): a right/full join nullifies every table
@@ -194,6 +275,11 @@ export class SelectBuilder<S extends SelectState> implements Promise<ResultRow<S
 		return this.#join<T, false>('cross', t);
 	}
 
+	/** @internal What `insert().select()` compiles into its own statement. */
+	getPlan(): SelectPlan {
+		return this.plan;
+	}
+
 	/** Bind placeholder values without executing. */
 	bind(input: Record<string, unknown>): SelectBuilder<S> {
 		return new SelectBuilder<S>(this.plan, this.executor, { ...this.input, ...input });
@@ -213,13 +299,13 @@ export class SelectBuilder<S extends SelectState> implements Promise<ResultRow<S
 	}
 
 	/** Name this select so it can be used as a table. */
-	as<TName extends string>(name: TName): Subquery<SubqueryColumns<ResultRow<S>>, TName> {
+	as<TName extends string>(name: TName): Subquery<RenamedColumns<SubqueryColumns<ResultRow<S>>, TName>, TName> {
 		return createSubquery(
 			name,
 			this,
 			subqueryColumns(this.plan, name),
 			projectedNullableGroups(this.plan),
-		) as unknown as Subquery<SubqueryColumns<ResultRow<S>>, TName>;
+		) as unknown as Subquery<RenamedColumns<SubqueryColumns<ResultRow<S>>, TName>, TName>;
 	}
 
 	async all(input?: Record<string, unknown>): Promise<ResultRow<S>[]> {
@@ -339,7 +425,8 @@ export class SelectRoot<TSelection extends Selection | undefined> {
 	from<T extends Table>(
 		t: T,
 	): SelectBuilder<{
-		row: TSelection extends Selection ? SelectionToRow<TSelection> : never;
+		selection: TSelection;
+		nullable: never;
 		baseName: NameOf<T>;
 		baseRow: InferSelect<T>;
 		joined: {};
@@ -353,7 +440,8 @@ export class SelectRoot<TSelection extends Selection | undefined> {
 
 	/** A select with no `from`: `db.select({ now: sql`unixepoch()` })`. */
 	compileStandalone(): SelectBuilder<{
-		row: TSelection extends Selection ? SelectionToRow<TSelection> : never;
+		selection: TSelection;
+		nullable: never;
 		baseName: string;
 		baseRow: never;
 		joined: {};

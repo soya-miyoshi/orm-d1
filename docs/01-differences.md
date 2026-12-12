@@ -123,8 +123,26 @@ violates a unique constraint, the first statement leaves zero rows.
 What `batch()` does not give you is the part of a transaction that reads before it decides:
 every statement is fixed before the batch is sent, so "read a row, then write depending on
 it" is two round trips and a race between them. Where only one caller may win, express it
-as one statement — a conditional `UPDATE … WHERE`, an `INSERT … ON CONFLICT`, or a
-`RETURNING` that reports whether the row was taken.
+as one statement — a conditional `UPDATE … WHERE`, an `INSERT … ON CONFLICT`, an
+`INSERT … SELECT … WHERE`, or a `RETURNING` that reports whether the row was taken.
+
+`insert().select()` is the one for a row that may only be created while a condition holds. A
+select with no `from` yields one row or none:
+
+```ts
+const taken = sql`(select count(*) from ${seats} where ${seats.eventId} = ${eventId})`;
+const result = await db.insert(seats).select(
+  db.select({ eventId: sql<string>`${eventId}`, userId: sql<string>`${userId}` })
+    .compileStandalone()
+    .where(sql`${taken} < ${capacity}`),
+);
+result.meta.changes; // 1, or 0 when it was full
+```
+
+Fields fill the columns of the same name, in any order. A column left out gets its SQL
+default; one whose default is `$defaultFn` or `$onUpdate` has to be selected, because a
+JavaScript function cannot run once per selected row, and leaving it out is a
+`CompileError`.
 
 ## A joined select inside `batch()` that projects two columns with the same name
 

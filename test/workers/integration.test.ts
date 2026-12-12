@@ -376,6 +376,42 @@ describe('batch', () => {
 	});
 });
 
+describe('insert … select on real D1', () => {
+	beforeEach(seed);
+
+	it('lets exactly one of many concurrent claims through', async () => {
+		const db = ormD1(DB);
+		const claim = (id: number) =>
+			db.insert(posts).select(
+				db.select({ id: sql<number>`${id}`, authorId: sql<number>`${2}`, title: sql<string>`${`claim ${id}`}` })
+					.compileStandalone()
+					.where(sql`not exists (select 1 from ${posts} where ${posts.authorId} = 2)`),
+			);
+		const results = await Promise.all(Array.from({ length: 20 }, (_, i) => claim(100 + i)));
+
+		expect(results.reduce((sum, r) => sum + r.meta.changes, 0)).toBe(1);
+		expect(await db.select({ n: count() }).from(posts).where(eq(posts.authorId, 2)).get()).toEqual({ n: 1 });
+	});
+
+	it('copies rows, returns them, and upserts from a joined select', async () => {
+		const db = ormD1(DB);
+		const source = db.select({ id: sql<number>`${posts.id} + 100`, authorId: posts.authorId, title: users.email })
+			.from(posts)
+			.innerJoin(users, eq(users.id, posts.authorId));
+		const copied = await db.insert(posts).select(source).returning({ id: posts.id, views: posts.views });
+		expect(copied).toEqual([{ id: 110, views: 0 }, { id: 111, views: 0 }]);
+
+		const again = db.select({ id: posts.id, authorId: posts.authorId, title: users.email })
+			.from(posts)
+			.innerJoin(users, eq(users.id, posts.authorId));
+		const [, rows] = await db.batch([
+			db.insert(posts).select(again).onConflictDoUpdate({ target: posts.id, set: { views: 9 } }),
+			db.select({ views: posts.views }).from(posts),
+		]);
+		expect(rows.every((r) => r.views === 9)).toBe(true);
+	});
+});
+
 describe('sessions', () => {
 	beforeEach(seed);
 

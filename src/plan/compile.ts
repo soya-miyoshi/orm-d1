@@ -513,6 +513,7 @@ const defaultChunk = (column: Column<any>): SQLChunk => ({
 });
 
 export function compileInsert<TRow>(plan: InsertPlan, ctx: RenderContext): CompiledQuery<TRow> {
+	if (plan.select) return compileInsertSelect<TRow>(plan, plan.select, ctx);
 	const columns = getFlatColumns(plan.table);
 	if (plan.values.length === 0) throw new CompileError('insert().values([]) has nothing to insert.');
 
@@ -676,6 +677,78 @@ export function compileInsert<TRow>(plan: InsertPlan, ctx: RenderContext): Compi
 		...returningInfo,
 	}, ctx);
 }
+
+/**
+ * `insert into t (…) select …`: one statement, so a `where` on the select
+ * guards the write atomically — the compare-and-set D1 otherwise has no
+ * spelling for, having no interactive transactions.
+ *
+ * The column list follows the projection, so fields match by name and never by
+ * position. Columns left out get their SQL default; one whose default is a
+ * JavaScript function is refused, because nothing here runs once per row.
+ */
+const compileInsertSelect = <TRow>(
+	plan: InsertPlan,
+	select: SelectPlan,
+	ctx: RenderContext,
+): CompiledQuery<TRow> => {
+	const columns = getFlatColumns(plan.table);
+	const fields = projectedColumns(select).map(({ path }) => {
+		const field = path[0]!;
+		const column = path.length === 1 && Object.hasOwn(columns, field) ? columns[field] : undefined;
+		if (!column) {
+			throw new CompileError(
+				`insert().select() projects "${path.join('.')}", which is not a column of `
+					+ `"${getTableName(plan.table)}". Name each selected field after the column it fills.`,
+			);
+		}
+		if (column.config.generated) {
+			throw new CompileError(`"${field}" is a generated column and cannot be inserted into.`);
+		}
+		return { field, column };
+	});
+	const given = new Set(fields.map((f) => f.field));
+	for (const [field, { config }] of Object.entries(columns)) {
+		if (given.has(field) || config.generated) continue;
+		if (config.defaultFn !== undefined || (config.onUpdateFn !== undefined && config.default === undefined)) {
+			throw new CompileError(
+				`insert().select() leaves out "${field}", whose default is a JavaScript function and cannot run once `
+					+ 'per selected row. Select a value for it.',
+			);
+		}
+	}
+
+	// `select … from a join b on conflict …` is ambiguous to SQLite's parser: the
+	// `on` reads as a join constraint. Its documented way out is a `where`.
+	const source = plan.onConflict && !select.where
+		? { ...select, where: { toQuery: () => ({ sql: 'true', params: [] }) } }
+		: select;
+	const inner = compileSelect<unknown>(source, ctx);
+
+	const writer = new Writer(ctx);
+	writer
+		.text(`insert into ${quoteIdentifier(getTableName(plan.table))} (`)
+		.text(fields.map((f) => quoteIdentifier(f.column.name)).join(', '))
+		.text(') ')
+		.query(inner);
+	if (plan.onConflict) writeOnConflict(writer, plan.onConflict, columns, ctx);
+	const returningInfo = writeReturning<TRow>(writer, plan.table, plan.returning, ctx);
+	const part = writer.toQuery();
+	if (part.params.length > ctx.maxParams) {
+		throw new CompileError(
+			`insert().select() binds ${part.params.length} parameters, over the limit of ${ctx.maxParams}. One `
+				+ 'statement cannot be chunked; bind fewer values.',
+		);
+	}
+	return sealed({
+		kind: 'insert',
+		sql: part.sql,
+		params: part.params,
+		parts: [part],
+		tables: [...new Set([getTableOriginalName(plan.table), ...inner.tables])],
+		...returningInfo,
+	}, ctx);
+};
 
 /** The entries that will actually render; `undefined` means "not set". */
 const definedValues = (

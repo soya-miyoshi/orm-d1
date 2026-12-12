@@ -1,4 +1,5 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
+import { integer, sqliteTable } from '../../src/index.js';
 import {
 	alias,
 	and,
@@ -196,6 +197,65 @@ describe('select compilation', () => {
 		type Left = RowOf<typeof leftJoined>;
 		const leftJoined = query.select().from(users).leftJoin(posts, on);
 		expectTypeOf<Left['users']>().toEqualTypeOf<InferSelect<typeof users>>();
+	});
+
+	// Checked by `tsgo`. A flat projection used to ignore the joins, so a
+	// `notNull` column of a table the join missed was typed as always present.
+	it('types a projected column as nullable when its table can be missed', () => {
+		const on = eq(posts.authorId, users.id);
+		type RowOf<T> = Awaited<T> extends readonly (infer R)[] ? R : never;
+		const flat = { email: users.email, title: posts.title, name: users.name };
+
+		const inner = query.select(flat).from(users).innerJoin(posts, on);
+		expectTypeOf<RowOf<typeof inner>>().toEqualTypeOf<{ email: string; title: string; name: string | null }>();
+		const left = query.select(flat).from(users).leftJoin(posts, on);
+		expectTypeOf<RowOf<typeof left>>().toEqualTypeOf<{ email: string; title: string | null; name: string | null }>();
+		const right = query.select(flat).from(users).rightJoin(posts, on);
+		expectTypeOf<RowOf<typeof right>>().toEqualTypeOf<{ email: string | null; title: string; name: string | null }>();
+		const full = query.select(flat).from(users).fullJoin(posts, on);
+		expectTypeOf<RowOf<typeof full>>().toEqualTypeOf<{ email: string | null; title: string | null; name: string | null }>();
+
+		// A later right join reaches every table before it.
+		const chained = query.select({ ...flat, tag: postTags.tag }).from(users).innerJoin(posts, on)
+			.rightJoin(postTags, eq(postTags.postId, posts.id));
+		expectTypeOf<RowOf<typeof chained>>()
+			.toEqualTypeOf<{ email: string | null; title: string | null; name: string | null; tag: string }>();
+
+		// Two reads of one table are told apart by alias.
+		const author = alias(users, 'author');
+		const self = query.select({ mine: users.email, theirs: author.email }).from(users)
+			.leftJoin(author, eq(author.id, users.id));
+		expectTypeOf<RowOf<typeof self>>().toEqualTypeOf<{ mine: string; theirs: string | null }>();
+
+		// And a subquery by its own name.
+		const sq = query.select({ id: posts.id, title: posts.title }).from(posts).as('sq');
+		const outer = query.select({ email: users.email, title: sq.title }).from(users).leftJoin(sq, eq(sq.id, users.id));
+		expectTypeOf<RowOf<typeof outer>>().toEqualTypeOf<{ email: string; title: string | null }>();
+	});
+
+	it('keeps a column of one table assignable to the same column of another', () => {
+		// Knowing the table must not make otherwise identical columns incompatible.
+		const byId = (t: { id: typeof posts.id }) => eq(t.id, 1);
+		const other = sqliteTable('other', { id: integer('id').primaryKey() });
+		expect(query.select({ id: other.id }).from(other).where(byId(other)).compile().sql).toContain('"other"."id" = ?');
+		byId(alias(posts, 'p'));
+	});
+
+	it('types a projected group the way the mapper returns it', () => {
+		const on = eq(posts.authorId, users.id);
+		type RowOf<T> = Awaited<T> extends readonly (infer R)[] ? R : never;
+		const grouped = query.select({
+			u: { email: users.email },
+			p: { title: posts.title, upper: sql<string>`upper(${posts.title})` },
+			mixed: { email: users.email, title: posts.title },
+			deep: { inner: { title: posts.title } },
+		}).from(users).leftJoin(posts, on);
+		expectTypeOf<RowOf<typeof grouped>>().toEqualTypeOf<{
+			u: { email: string };
+			p: { title: string; upper: string } | null;
+			mixed: { email: string; title: string | null };
+			deep: { inner: { title: string | null } };
+		}>();
 	});
 
 	it('keeps natural names when no two collide', () => {

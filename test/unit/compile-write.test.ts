@@ -455,3 +455,85 @@ describe('insert compile output is unaffected by the per-row hoisting', () => {
 		]);
 	});
 });
+
+describe('insert … select', () => {
+	const archive = sqliteTable('archive', {
+		id: integer('id').primaryKey(),
+		heading: text('heading_text').notNull(),
+		views: integer('views').notNull().default(0),
+		doubled: integer('doubled').generatedAlwaysAs(sql`views * 2`),
+	});
+
+	it('matches fields to columns by name, whatever their order', () => {
+		const compiled = query.insert(archive)
+			.select(query.select({ heading: posts.title, id: posts.id }).from(posts).where(eq(posts.views, 7)))
+			.compile();
+
+		expect(compiled.sql).toBe(
+			'insert into "archive" ("heading_text", "id") select "posts"."title" as "heading", "posts"."id" '
+				+ 'from "posts" where "posts"."views" = ?',
+		);
+		expect(compiled.params).toMatchObject([{ k: 'const', v: 7 }]);
+		expect(compiled.tables).toEqual(['archive', 'posts']);
+	});
+
+	it('guards a single row with a source-less select, keeping parameters in order', () => {
+		const compiled = query.insert(archive)
+			.select(
+				query.select({ id: sql<number>`${1}`, heading: sql<string>`${'a'}` }).compileStandalone()
+					.where(sql`(select count(*) from ${archive}) < ${10}`),
+			)
+			.onConflictDoUpdate({ target: archive.id, set: { heading: 'b' } })
+			.returning({ id: archive.id })
+			.compile();
+
+		expect(compiled.sql).toBe(
+			'insert into "archive" ("id", "heading_text") select ? as "id", ? as "heading" '
+				+ 'where (select count(*) from "archive") < ? '
+				+ 'on conflict ("id") do update set "heading_text" = ? returning "id"',
+		);
+		expect(compiled.params.map((p) => (p as { v: unknown }).v)).toEqual([1, 'a', 10, 'b']);
+	});
+
+	it('adds a where before "on conflict", which SQLite would read as a join constraint', () => {
+		const source = query.select({ id: posts.id, heading: posts.title }).from(posts)
+			.innerJoin(users, eq(users.id, posts.authorId));
+		expect(query.insert(archive).select(source).onConflictDoNothing().compile().sql)
+			.toContain(' where true on conflict do nothing');
+		expect(query.insert(archive).select(source).compile().sql).not.toContain('where true');
+	});
+
+	it('refuses a projection the table cannot take, naming the field', () => {
+		const insertAny = (selection: Record<string, unknown>) => () =>
+			query.insert(archive).select(query.select(selection as never).from(posts) as never).compile();
+
+		expect(insertAny({ id: posts.id, nope: posts.title })).toThrow(/"nope", which is not a column of "archive"/);
+		expect(insertAny({ id: posts.id, constructor: posts.title })).toThrow(/"constructor", which is not a column/);
+		expect(insertAny({ id: posts.id, heading: { text: posts.title } })).toThrow(/"heading\.text"/);
+		expect(insertAny({ id: posts.id, doubled: posts.views })).toThrow(/generated column/);
+	});
+
+	it('refuses to skip a default that is a JavaScript function', () => {
+		expect(() => query.insert(users).select(query.select({ email: posts.title }).from(posts)).compile())
+			.toThrow(/leaves out "createdAt"/);
+	});
+
+	it('refuses more parameters than one statement may bind', () => {
+		const many = sql.join(Array.from({ length: 101 }, (_, i) => sql`${i}`), ' + ');
+		expect(() =>
+			query.insert(archive)
+				.select(query.select({ id: sql<number>`${many}`, heading: posts.title }).from(posts))
+				.compile()
+		).toThrow(/binds 101 parameters, over the limit of 100/);
+	});
+
+	// Checked by `tsgo`.
+	it('types the select against the table', () => {
+		// @ts-expect-error `heading` is required.
+		query.insert(archive).select(query.select({ id: posts.id }).from(posts));
+		// @ts-expect-error `heading` is text.
+		query.insert(archive).select(query.select({ id: posts.id, heading: posts.views }).from(posts));
+		// @ts-expect-error a left join can leave `heading` null.
+		query.insert(archive).select(query.select({ id: users.id, heading: posts.title }).from(users).leftJoin(posts, eq(posts.id, users.id)));
+	});
+});

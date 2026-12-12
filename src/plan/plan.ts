@@ -49,6 +49,8 @@ export interface InsertPlan {
 	readonly kind: 'insert';
 	readonly table: Table;
 	readonly values: readonly Record<string, unknown>[];
+	/** `insert … select`: the rows come from this statement and `values` is empty. */
+	readonly select?: SelectPlan | undefined;
 	readonly onConflict: OnConflict | undefined;
 	readonly returning: Selection | true | undefined;
 }

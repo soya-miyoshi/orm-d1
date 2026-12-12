@@ -1003,13 +1003,14 @@ deletes user code) → `[F-091]`, `[F-093]` (new surface).
 - **Question for the human**: this is `[F-082]`'s parked question, with a recommendation attached. Deciding it closes both items.
 - **Prove it**: the downstream app deletes its bridge and calls `db.all(sql\`…\`)` directly, with its own suite as the acceptance test. In this repo: `test/workers/` gains a case binding an `inArray` list whose length sits between `defaultRenderContext.jsonEachThreshold` and a database configured with a different `jsonEachThreshold`, plus one binding a `$defaultFn` column through the raw path; `npm run test:workers` red → green.
 
-### [F-093] No `insert … select … where`, so D1's only atomic compare-and-set is unreachable from the builder — status: needs-human — severity: med — area: sql/builders — NEW-SURFACE
+### [F-093] No `insert … select … where`, so D1's only atomic compare-and-set is unreachable from the builder — status: done (2026-12-13) — severity: med — area: sql/builders — NEW-SURFACE
 - **Where**: `src/builders/insert.ts:127` (`values` is the only entry point)
 - **Defect**: `insert()` accepts rows and nothing else. D1 has no interactive transactions — `docs/01` says so and refuses to pretend otherwise — which leaves a single statement as the only unit of atomicity, and therefore `insert … select … where (<predicate>)` as the only way to write "claim a slot if one is free" without a read-then-write race.
 - **Failure scenario**: any bounded resource with concurrent claimants — the canonical one is a capacity-limited row where the count of live children must stay below a limit. Count-then-insert cannot hold the count across the `await`, so two simultaneous claims for the last slot both win. The correct statement is expressible in SQLite and in D1; it is not expressible in this builder, so the downstream app drops to raw SQL for exactly the operation where being wrong is a paid-for overbooking.
 - **Fix**: add `insert(t).select(selectBuilder)`, matching `drizzle-orm`'s spelling so the `docs/04` reverse-alias invariant holds. The hard half is the guard predicate: Drizzle expresses it as a `where` on the inner select, which requires the inner select to be a source-less `select <literals> where <cond>` — confirm SQLite accepts that shape before designing around it.
 - **Question for the human**: add the surface, or document the raw-SQL recipe in `docs/02` under a heading about atomicity on D1, next to the `batch()` discussion that already explains why transactions are absent? The second is cheap and would at least make the pattern findable; the first is what makes it checked.
 - **Prove it**: `test/workers/` gains a concurrency case issuing N simultaneous conditional inserts against a limit of 1 and asserting exactly one row lands; `npm run test:workers` red → green.
+- **Resolved**: the owner asked for it upstream (2026-12-13). `insert(t).select(query)` compiles the select into the same statement; SQLite accepts the source-less form, spelled `select({…}).compileStandalone().where(…)`. The concurrency case is in `test/workers/integration.test.ts`.
 
 ### [F-094] `$inferSelect` / `$inferInsert` are missing from the table type — status: done (this batch) — severity: med — area: schema — COMPAT-DEFECT
 - **Where**: `src/schema/table.ts` (the built-table type), helpers already present at `src/schema/infer.ts:58-59`
@@ -1642,3 +1643,10 @@ the price is a breaking change to the relations types, a permanent obligation to
 Drizzle's internal type representation, and drift that does not error. Keeping
 `drizzle-orm` as a type-only devDependency and `PothosRelations` for the generic costs
 nothing at runtime and keeps all eight checks.
+
+### [F-147] A flat projection over an outer join is typed as never null — status: done (2026-12-13) — severity: med — area: types — COMPAT-DEFECT
+- **Where**: `src/builders/select.ts` (`SelectionToRow`)
+- **Defect**: `select({ title: posts.title }).from(users).leftJoin(posts, …)` typed `title` as `string`. The runtime returns `null` when the join misses, and Drizzle types it `string | null`. Only the implicit, per-table row shape read the joins; a hand-written projection was mapped before any join was known, and a nested group the mapper collapses to `null` was typed as always present.
+- **Failure scenario**: a left-joined "my vote" column reads as `number`, so `row.vote.toFixed()` typechecks and throws on every row without a vote. Found in a downstream app that had to wrap the column in `sql<T | null>`.
+- **Fix**: columns carry their table's name in their phantom metadata (`ColumnMeta.tableName`), `SelectState` folds the nullable tables per join the way `nullableTables` does, and the projection is mapped when the row type is read. Type-only.
+- **Note for the release**: code that read such a column without a null check stops compiling. The value could already be `null`.

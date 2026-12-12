@@ -3,7 +3,7 @@ import type { InferInsert, InferSelect } from './infer.js';
 import { MAX_COLUMNS_PER_TABLE } from '../limits.js';
 import type { Query, SQLChunk } from '../sql/sql.js';
 import { quoteIdentifier } from '../sql/sql.js';
-import type { Column, ColumnBuilder, ColumnMeta, ReferentialAction } from './columns.js';
+import type { Column, ColumnBuilder, ColumnMeta, ReferentialAction, TableTag } from './columns.js';
 import { isColumn } from './columns.js';
 import type { TableExtra } from './constraints.js';
 import { indexName, isTableExtra, uniqueConstraintName } from './constraints.js';
@@ -90,8 +90,15 @@ export type NameOf<T> = T extends TableMeta<any, infer N> ? N : string;
 
 export type BuilderMap = Record<string, ColumnBuilder<any>>;
 
-export type BuiltColumns<T extends BuilderMap> = {
-	[K in keyof T]: T[K] extends ColumnBuilder<infer M extends ColumnMeta> ? Column<M> : never;
+export type BuiltColumns<T extends BuilderMap, TName extends string = string> = {
+	[K in keyof T]: T[K] extends ColumnBuilder<infer M extends ColumnMeta> ? Column<M & { tableName: TableTag<TName> }> : never;
+};
+
+/** The same columns read through another name, as `alias()` rebinds them. */
+export type RenamedColumns<C, TName extends string> = {
+	[K in keyof C]: C[K] extends Column<infer M extends ColumnMeta> ? Column<Omit<M, 'tableName'> & { tableName: TableTag<TName> }>
+		: C[K] extends ColumnsMap ? RenamedColumns<C[K], TName>
+		: C[K];
 };
 
 type ExtrasResult = readonly TableExtra[] | Record<string, TableExtra> | TableExtra | void;
@@ -160,8 +167,8 @@ const buildTable = (
 export function table<TName extends string, TBuilders extends BuilderMap>(
 	name: TName,
 	builders: TBuilders,
-	extras?: (columns: BuiltColumns<TBuilders>) => ExtrasResult,
-): Table<BuiltColumns<TBuilders>, TName> {
+	extras?: (columns: BuiltColumns<TBuilders, TName>) => ExtrasResult,
+): Table<BuiltColumns<TBuilders, TName>, TName> {
 	const columns: ColumnsMap = {};
 
 	for (const [key, builder] of Object.entries(builders)) {
@@ -185,13 +192,13 @@ export function table<TName extends string, TBuilders extends BuilderMap>(
 
 	let extraList: TableExtra[] = [];
 	if (extras) {
-		const result = extras(columns as BuiltColumns<TBuilders>);
+		const result = extras(columns as BuiltColumns<TBuilders, TName>);
 		if (Array.isArray(result)) extraList = result.filter(isTableExtra);
 		else if (isTableExtra(result)) extraList = [result];
 		else if (result) extraList = Object.values(result as Record<string, TableExtra>).filter(isTableExtra);
 	}
 
-	return buildTable(name, name, columns, extraList) as unknown as Table<BuiltColumns<TBuilders>, TName>;
+	return buildTable(name, name, columns, extraList) as unknown as Table<BuiltColumns<TBuilders, TName>, TName>;
 }
 
 /** Drizzle-compatible alias for {@link table}. */
@@ -488,7 +495,7 @@ export const getTableConfig = (t: Table): TableConfig => {
 export function alias<T extends Table, TName extends string>(
 	t: T,
 	aliasName: TName,
-): T extends Table<infer C> ? Table<C, TName> : never {
+): T extends Table<infer C extends ColumnsMap> ? Table<RenamedColumns<C, TName> & ColumnsMap, TName> : never {
 	// Recursive because a subquery over grouped rows nests its columns, and a
 	// subquery is a table everywhere except the `from` clause.
 	const rebind = (map: ColumnsMap): ColumnsMap => {

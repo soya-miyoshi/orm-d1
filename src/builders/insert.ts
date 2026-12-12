@@ -1,6 +1,6 @@
 import type { CompiledQuery } from '../plan/compile.js';
 import { compileInsert } from '../plan/compile.js';
-import type { InsertPlan, Selection } from '../plan/plan.js';
+import type { InsertPlan, Selection, SelectPlan } from '../plan/plan.js';
 import type { Column } from '../schema/columns.js';
 import type { InferInsert, InferSelect } from '../schema/infer.js';
 import type { Table } from '../schema/table.js';
@@ -9,6 +9,16 @@ import type { Placeholder, SQLChunk } from '../sql/sql.js';
 import type { SelectionToRow } from './select.js';
 import type { QueryExecutor, Runnable } from './types.js';
 import { executor, resolveContext } from './types.js';
+
+/**
+ * A select whose rows fit the table. Structural, so a field of the wrong type or
+ * a missing required column is an error on the argument itself.
+ */
+export interface InsertSource<T extends Table> {
+	readonly __result?: InferInsert<T>[];
+	/** @internal */
+	getPlan(): SelectPlan;
+}
 
 /** Values accepted for a column: a literal, a placeholder, or raw SQL. */
 export type InsertValues<T extends Table> = {
@@ -123,6 +133,32 @@ export class InsertBuilder<T extends Table, TRow = never, THasRows extends boole
 
 export class InsertRoot<T extends Table> {
 	constructor(private readonly table: T, private readonly executor: QueryExecutor | undefined) {}
+
+	/**
+	 * Insert the rows a select produces, matching its fields to columns by name.
+	 *
+	 * With no `from`, this inserts one row only if a condition still holds, in a
+	 * single statement:
+	 *
+	 * ```ts
+	 * db.insert(seats).select(
+	 *   db.select({ id: sql<string>`${id}` }).where(sql`(select count(*) from ${seats}) < 10`),
+	 * );
+	 * ```
+	 */
+	select(source: InsertSource<T>): InsertBuilder<T> {
+		return new InsertBuilder<T>(
+			{
+				kind: 'insert',
+				table: this.table as Table,
+				values: [],
+				select: source.getPlan(),
+				onConflict: undefined,
+				returning: undefined,
+			},
+			this.executor,
+		);
+	}
 
 	values(values: InsertValues<T> | readonly InsertValues<T>[]): InsertBuilder<T> {
 		const rows = (Array.isArray(values) ? values : [values]) as Record<string, unknown>[];
